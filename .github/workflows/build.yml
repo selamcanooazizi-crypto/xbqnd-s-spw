@@ -1,0 +1,196 @@
+name: Build Hover Items
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        mc: ['1.21', '1.20.1']
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+      - name: Proje dosyalarini olustur
+        run: |
+          set -e
+          mkdir -p proj && cd proj
+          mkdir -p "$(dirname settings.gradle)"
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { maven { url 'https://maven.fabricmc.net/' }; gradlePluginPortal(); mavenCentral() } }
+          rootProject.name = 'hover-items'
+          EOF
+          mkdir -p "$(dirname gradle.properties)"
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2G
+          mod_version=1.0.0
+          EOF
+          mkdir -p "$(dirname build.gradle)"
+          cat > build.gradle <<'EOF'
+          plugins { id 'fabric-loom' version '1.7-SNAPSHOT' }
+
+          // kullanim: gradle build -Pmc=1.21   veya   -Pmc=1.20.1
+          def mc = project.findProperty('mc') ?: '1.21'
+          def vp = new Properties(); file("versions/${mc}.properties").withInputStream { vp.load(it) }
+
+          version = "${mod_version}+mc${mc}"
+          base { archivesName = 'hover-items' }
+
+          repositories { mavenCentral() }
+          dependencies {
+              minecraft "com.mojang:minecraft:${vp.minecraft_version}"
+              mappings "net.fabricmc:yarn:${vp.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${vp.loader_version}"
+          }
+          processResources {
+              inputs.property 'version', mod_version
+              filesMatching('fabric.mod.json') {
+                  expand version: mod_version, mc_dep: vp.mc_dep, java: vp.java_version
+              }
+          }
+          tasks.withType(JavaCompile).configureEach { options.release = (vp.java_version as int); options.encoding = 'UTF-8' }
+          EOF
+          mkdir -p "$(dirname versions/1.21.properties)"
+          cat > versions/1.21.properties <<'EOF'
+          minecraft_version=1.21
+          yarn_mappings=1.21+build.9
+          loader_version=0.16.5
+          mc_dep=~1.21
+          java_version=21
+          EOF
+          mkdir -p "$(dirname versions/1.20.1.properties)"
+          cat > versions/1.20.1.properties <<'EOF'
+          minecraft_version=1.20.1
+          yarn_mappings=1.20.1+build.10
+          loader_version=0.16.5
+          mc_dep=1.20.1
+          java_version=17
+          EOF
+          mkdir -p "$(dirname src/main/resources/fabric.mod.json)"
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "hoveritems",
+            "version": "${version}",
+            "name": "Hover Items",
+            "description": "Sol CTRL + Q tuşlarına basılı tutarken envanterde itemlerin üzerinde gezdirirsen (fareyi kaydırırsan) itemleri çok hızlı bir şekilde atar.",
+            "authors": ["Hover Items"],
+            "license": "BSD-3-Clause",
+            "icon": "assets/hoveritems/icon.png",
+            "environment": "client",
+            "mixins": ["hoveritems.mixins.json"],
+            "depends": { "fabricloader": ">=0.15.0", "minecraft": "${mc_dep}", "java": ">=${java}" }
+          }
+          EOF
+          mkdir -p "$(dirname src/main/resources/hoveritems.mixins.json)"
+          cat > src/main/resources/hoveritems.mixins.json <<'EOF'
+          {
+            "required": true,
+            "package": "hover.items.mixin",
+            "compatibilityLevel": "JAVA_17",
+            "client": ["HandledScreenMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          EOF
+          mkdir -p "$(dirname src/main/java/hover/items/mixin/HandledScreenMixin.java)"
+          cat > src/main/java/hover/items/mixin/HandledScreenMixin.java <<'EOF'
+          package hover.items.mixin;
+
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.ingame.CreativeInventoryScreen;
+          import net.minecraft.client.gui.screen.ingame.HandledScreen;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.screen.slot.Slot;
+          import net.minecraft.screen.slot.SlotActionType;
+          import org.lwjgl.glfw.GLFW;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.Shadow;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          /**
+           * Sol CTRL + Q basili tutulurken fare ile gezdirilen slottaki item yigini
+           * her karede atilir (Ctrl+Q = tum yigin). Ayar, tus atama veya menu yok.
+           */
+          @Mixin(HandledScreen.class)
+          public abstract class HandledScreenMixin {
+              @Shadow protected Slot focusedSlot;
+
+              @Inject(method = "render", at = @At("TAIL"))
+              private void hoveritems$fastDrop(DrawContext context, int mouseX, int mouseY, float delta, CallbackInfo ci) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (mc.player == null || mc.interactionManager == null) return;
+                  HandledScreen<?> self = (HandledScreen<?>) (Object) this;
+                  if (self instanceof CreativeInventoryScreen) return;
+
+                  long window = mc.getWindow().getHandle();
+                  if (!InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_LEFT_CONTROL)
+                          || !InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_Q)) return;
+
+                  Slot slot = this.focusedSlot;
+                  if (slot == null || !slot.hasStack() || !slot.canTakeItems(mc.player)) return;
+                  if (!self.getScreenHandler().getCursorStack().isEmpty()) return;
+
+                  mc.interactionManager.clickSlot(self.getScreenHandler().syncId, slot.id, 1, SlotActionType.THROW, mc.player);
+              }
+          }
+          EOF
+          mkdir -p src/main/resources/assets/hoveritems
+          python3 - <<'PY'
+          import zlib,struct,math
+          W=128
+          def seg(px,py,ax,ay,bx,by):
+              dx,dy=bx-ax,by-ay
+              t=max(0,min(1,((px-ax)*dx+(py-ay)*dy)/(dx*dx+dy*dy)))
+              return math.hypot(px-(ax+t*dx),py-(ay+t*dy))
+          rows=b""
+          for y in range(W):
+              r=b"\x00"
+              for x in range(W):
+                  c=(30,30,36)
+                  if 4<=min(x,y,W-1-x,W-1-y)<=8: c=(90,200,255)
+                  d=math.hypot(x-62,y-58)
+                  if 20<=d<=36 or seg(x,y,72,72,100,100)<=7: c=(255,255,255)
+                  r+=bytes(c)
+              rows+=r
+          def ch(t,d): return struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)&0xffffffff)
+          png=b"\x89PNG\r\n\x1a\n"+ch(b"IHDR",struct.pack(">IIBBBBB",W,W,8,2,0,0,0))+ch(b"IDAT",zlib.compress(rows,9))+ch(b"IEND",b"")
+          open("src/main/resources/assets/hoveritems/icon.png","wb").write(png)
+          PY
+      - name: Derle
+        working-directory: proj
+        run: |
+          gradle build -Pmc=${{ matrix.mc }} --no-daemon
+          mkdir -p ../out
+          for f in build/libs/hover-items-*.jar; do
+            case "$f" in *-sources.jar) ;; *) cp "$f" ../out/hover-items-${{ matrix.mc }}.jar ;; esac
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jar-${{ matrix.mc }}
+          path: out/*.jar
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          pattern: jar-*
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Hover Items
+          files: out/*.jar
+          make_latest: true
